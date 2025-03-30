@@ -11,6 +11,8 @@ from importlib.metadata import version
 from pathlib import Path
 from typing import cast, Dict, List, Optional
 
+import uvloop
+
 from typing_inspection.introspection import get_literal_values
 
 from pydantic_ai.exceptions import UserError
@@ -42,6 +44,7 @@ from pydantic_ai.messages import ModelMessage, PartDeltaEvent, TextPartDelta
 
 __version__ = version('pydantic-ai-slim')
 
+asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
 
 def load_mcp_config(config_path: str = "mcp_config.json") -> Dict:
     """Load MCP server configurations from a JSON file."""
@@ -168,7 +171,8 @@ Special prompt:
     session = PromptSession(history=FileHistory(str(history)))  # type: ignore
     multiline = False
     messages: list[ModelMessage] = []
-
+    
+    # Interactive mode
     while True:
         try:
             auto_suggest = CustomAutoSuggest(['/markdown', '/multiline', '/exit'])
@@ -209,9 +213,10 @@ Special prompt:
                 console.print(f'[red]Unknown command[/red] [magenta]`{ident_prompt}`[/magenta]')
         else:
             try:
+                # Create a fresh event loop for each prompt to avoid conflicts
                 messages = asyncio.run(ask_agent(agent, text, stream, console, messages))
             except KeyboardInterrupt:
-                return 0
+                pass
 
 
 async def ask_agent(
@@ -221,47 +226,47 @@ async def ask_agent(
     console: Console,
     messages: list[ModelMessage] | None = None,
 ) -> list[ModelMessage]:  # pragma: no cover
+    """Process a prompt with MCP servers for a single interaction"""
     status: None | Status = Status('[dim]Working on it…[/dim]', console=console)
     live = Live('', refresh_per_second=15, console=console)
     status.start()
 
-    async with agent.iter(prompt, message_history=messages) as agent_run:
-        console.print('\nResponse:', style='green')
+    # Start MCP servers for this interaction only
+    async with agent.run_mcp_servers() as servers:
+        async with agent.iter(prompt, message_history=messages) as agent_run:
+            console.print('\nResponse:', style='green')
 
-        content: str = ''
-        interrupted = False
-        try:
-            node = agent_run.next_node
-            while not isinstance(node, End):
-                node = await agent_run.next(node)
-                if Agent.is_model_request_node(node):
-                    async with node.stream(agent_run.ctx) as handle_stream:
-                        # NOTE(Marcelo): It took me a lot of time to figure out how to stop `status` and start `live`
-                        # in a context manager, so I had to do it manually with `stop` and `start` methods.
-                        # PR welcome to simplify this code.
-                        if status is not None:
-                            status.stop()
-                            status = None
-                        if not live.is_started:
-                            live.start()
-                        async for event in handle_stream:
-                            if isinstance(event, PartDeltaEvent) and isinstance(event.delta, TextPartDelta):
-                                if stream:
-                                    content += event.delta.content_delta
-                                    live.update(Markdown(content))
-        except KeyboardInterrupt:
-            interrupted = True
-        finally:
-            live.stop()
+            content: str = ''
+            interrupted = False
+            try:
+                node = agent_run.next_node
+                while not isinstance(node, End):
+                    node = await agent_run.next(node)
+                    if Agent.is_model_request_node(node):
+                        async with node.stream(agent_run.ctx) as handle_stream:
+                            if status is not None:
+                                status.stop()
+                                status = None
+                            if not live.is_started:
+                                live.start()
+                            async for event in handle_stream:
+                                if isinstance(event, PartDeltaEvent) and isinstance(event.delta, TextPartDelta):
+                                    if stream:
+                                        content += event.delta.content_delta
+                                        live.update(Markdown(content))
+            except KeyboardInterrupt:
+                interrupted = True
+            finally:
+                live.stop()
 
-        if interrupted:
-            console.print('[dim]Interrupted[/dim]')
+            if interrupted:
+                console.print('[dim]Interrupted[/dim]')
 
-        assert agent_run.result
-        if not stream:
-            content = agent_run.result.data
-            console.print(Markdown(content))
-        return agent_run.result.all_messages()
+            assert agent_run.result
+            if not stream:
+                content = agent_run.result.data
+                console.print(Markdown(content))
+            return agent_run.result.all_messages()
 
 
 class CustomAutoSuggest(AutoSuggestFromHistory):
