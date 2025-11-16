@@ -23,7 +23,7 @@ agent = Agent(model, mcp_servers=[fs_server, git_server])
 async def main():
     async with agent.run_mcp_servers():
         result = await agent.run("whats in the current dir git repository")
-    print(result.data)
+    print(result.output)
 
 if __name__ == "__main__":
     asyncio.run(main())
